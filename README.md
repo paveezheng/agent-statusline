@@ -3,7 +3,7 @@
 统一管理并跨设备同步各类 AI Agent CLI 的底部状态栏（`statusline`），让 **Antigravity CLI (`agy`)**、**Claude Code (`claude`)**、**OpenAI Codex CLI (`codex`)**、**Grok CLI (`grok`)** 等工具在不同设备上保持一致的视觉风格与信息布局。
 
 > [!NOTE]
-> 项目当前处于初始化阶段，本文档定义整体目标、支持的 Agent 机制与规划结构，具体渲染脚本与跨设备安装工具将陆续补充。
+> 目前已完成 **`agy`（Antigravity CLI）** 的定制 statusline 模板与测试验证；`claude`、`codex`、`grok` 的适配脚本与自动化跨设备安装器将基于相同布局风格陆续补齐。
 
 ## 为什么需要这个项目
 
@@ -25,7 +25,7 @@
 
 | Agent | CLI 命令 | 配置文件位置 | 集成方式 | 状态 |
 | --- | --- | --- | --- | --- |
-| **Antigravity CLI** | `agy` | `~/.gemini/antigravity-cli/settings.json` (`statusLine`) | 自定义脚本（`stdin` JSON -> `stdout`） | 规划中 |
+| **Antigravity CLI** | `agy` | `~/.gemini/antigravity-cli/settings.json` (`statusLine`) | 自定义脚本（`stdin` JSON -> `stdout`） | 已可用（[agents/agy/](./agents/agy/)） |
 | **Claude Code** | `claude` | `~/.claude/settings.json` (`statusLine`) | 自定义脚本（`stdin` JSON -> `stdout`） | 规划中 |
 | **OpenAI Codex CLI** | `codex` | `~/.codex/config.toml` (`[tui].status_line`) | 原生内置项列表（按相同信息顺序对齐） | 规划中 |
 | **Grok CLI** | `grok` | `~/.grok/config.toml` (`[ui.status_line]`) | 自定义脚本（`command`）或原生内置项（`builtin`） | 规划中 |
@@ -34,16 +34,46 @@
 
 ```text
 agent-statusline/
-├── AGENTS.md          # 给 AI Agents 阅读的仓库开发与维护规范
-├── README.md          # 项目说明与使用指南
-├── shared/            # 跨 Agent 复用的格式化、主题配色、Git 状态等公共逻辑
+├── AGENTS.md                        # 给 AI Agents 阅读的仓库开发与维护规范
+├── README.md                        # 项目说明与使用指南
 ├── agents/
-│   ├── agy/           # Antigravity CLI 适配脚本与配置模板
-│   ├── claude/        # Claude Code 适配脚本与配置模板
-│   ├── codex/         # Codex CLI 内置 status_line 配置片段
-│   └── grok/          # Grok CLI 适配脚本与配置模板
-├── scripts/           # 跨设备安装、配置合并、卸载与验证脚本
-└── tests/             # 各 Agent 模拟 payload 与渲染测试
+│   └── agy/                         # Antigravity CLI 适配脚本与配置片段模板
+│       ├── statusline.sh
+│       └── settings.snippet.json
+└── tests/                           # 各 Agent 模拟 payload 与渲染测试
+    ├── agy.json
+    └── test_agy.sh
+```
+
+> 随着 `claude`、`codex`、`grok` 接入，后续将按需扩展 `shared/` 公共渲染层与 `scripts/` 跨设备安装器。
+
+## Antigravity CLI (`agy`) 模板说明
+
+`agents/agy/statusline.sh` 展示效果示例（宽屏单行，中/窄屏自动折行自适应）：
+
+```text
+~/C/agent-statusline main* +5 -2 ctx █░············· 9.7% tok 149k A 2 S 1 T 1 SB off tps 90.0    accept-edits Gemini 4 Neon (XHigh)
+```
+
+- **左侧信息**：Fish 风格路径首字母缩写（保留末级目录名）、Git 分支与脏标记（`*`）及未提交增删行数（`+N` / `-M`）。
+- **状态统计**：15 段 Unicode 上下文进度条与百分比（`ctx`）、会话累计 token（`tok`）、非零时自动显示的 `A`（artifacts）/ `S`（subagents）/ `T`（tasks）、沙箱状态（`SB ON/off`）、以及基于毫秒级状态机计算的纯生成吞吐速度（`tps`）。
+- **右侧对齐**：当前执行模式（`default` / `auto` / `accept-edits` / `plan`）与当前模型名称，右对齐贴齐终端边缘。
+- **运行依赖**：`bash`、`jq`（缺失时安全降级）、`git`（可选，用于分支与 diff 统计）。
+
+### 手动启用（在 `install.sh` 完成前）
+
+```bash
+mkdir -p ~/.gemini/antigravity-cli
+cp ./agents/agy/statusline.sh ~/.gemini/antigravity-cli/statusline.sh
+chmod +x ~/.gemini/antigravity-cli/statusline.sh
+```
+
+然后在 `agy` 中运行 `/statusline ~/.gemini/antigravity-cli/statusline.sh`，或参考 [agents/agy/settings.snippet.json](./agents/agy/settings.snippet.json) 将 `statusLine` 字段合并到 `~/.gemini/antigravity-cli/settings.json`。
+
+### 验证测试
+
+```bash
+./tests/test_agy.sh
 ```
 
 ## 跨设备同步工作流（规划）

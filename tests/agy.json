@@ -1,0 +1,42 @@
+{
+  "cwd": "/home/user/projects/agent-statusline",
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "conversation_id": "00000000-0000-4000-8000-000000000001",
+  "model": {
+    "id": "Gemini 4 Neon (XHigh)",
+    "display_name": "Gemini 4 Neon (XHigh)",
+    "effort": "xhigh"
+  },
+  "workspace": {
+    "current_dir": "/home/user/projects/agent-statusline",
+    "project_dir": "/home/user/projects/agent-statusline"
+  },
+  "version": "1.5.27",
+  "context_window": {
+    "total_input_tokens": 88244,
+    "total_output_tokens": 61074,
+    "context_window_size": 1048576,
+    "used_percentage": 9.7,
+    "remaining_percentage": 90.3
+  },
+  "agent_state": "idle",
+  "vcs": {
+    "type": "git",
+    "branch": "main",
+    "dirty": true
+  },
+  "cycle_mode": "accept-edits",
+  "sandbox": {
+    "enabled": false
+  },
+  "artifact_count": 2,
+  "subagents": [
+    {
+      "name": "research",
+      "role": "Codebase Researcher",
+      "status": "completed"
+    }
+  ],
+  "task_count": 1,
+  "terminal_width": 140
+}
