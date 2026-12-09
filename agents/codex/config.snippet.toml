@@ -1,0 +1,10 @@
+[tui]
+status_line = [
+  "model-with-reasoning",
+  "current-dir",
+  "context-remaining",
+  "context-window-size",
+  "used-tokens",
+  "session-id",
+]
+status_line_use_colors = true

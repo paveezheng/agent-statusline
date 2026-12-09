@@ -3,7 +3,7 @@
 统一管理并跨设备同步各类 AI Agent CLI 的底部状态栏（`statusline`），让 **Antigravity CLI (`agy`)**、**Claude Code (`claude`)**、**OpenAI Codex CLI (`codex`)**、**Grok CLI (`grok`)** 等工具在不同设备上保持一致的视觉风格与信息布局。
 
 > [!NOTE]
-> 目前已完成 **`agy`（Antigravity CLI）** 的定制 statusline 模板与测试验证；`claude`、`codex`、`grok` 的适配脚本与自动化跨设备安装器将基于相同布局风格陆续补齐。
+> 目前已完成 **`agy`（Antigravity CLI）**、**`claude`（Claude Code）**、**`codex`（OpenAI Codex CLI）** 与 **`grok`（Grok Build / Grok CLI）** 四类 Agent 的 statusline 模板、配置片段与测试验证；自动化跨设备安装器（`scripts/install.sh`）将随后补齐。
 
 ## 为什么需要这个项目
 
@@ -26,26 +26,40 @@
 | Agent | CLI 命令 | 配置文件位置 | 集成方式 | 状态 |
 | --- | --- | --- | --- | --- |
 | **Antigravity CLI** | `agy` | `~/.gemini/antigravity-cli/settings.json` (`statusLine`) | 自定义脚本（`stdin` JSON -> `stdout`） | 已可用（[agents/agy/](./agents/agy/)） |
-| **Claude Code** | `claude` | `~/.claude/settings.json` (`statusLine`) | 自定义脚本（`stdin` JSON -> `stdout`） | 规划中 |
-| **OpenAI Codex CLI** | `codex` | `~/.codex/config.toml` (`[tui].status_line`) | 原生内置项列表（按相同信息顺序对齐） | 规划中 |
-| **Grok CLI** | `grok` | `~/.grok/config.toml` (`[ui.status_line]`) | 自定义脚本（`command`）或原生内置项（`builtin`） | 规划中 |
+| **Claude Code** | `claude` | `~/.claude/settings.json` (`statusLine`) | 自定义脚本（`stdin` JSON -> `stdout`） | 已可用（[agents/claude/](./agents/claude/)） |
+| **OpenAI Codex CLI** | `codex` | `~/.codex/config.toml` (`[tui].status_line`) | 原生内置项列表 | 已可用（[agents/codex/](./agents/codex/)） |
+| **Grok Build / CLI** | `grok` | `~/.grok/config.toml` (`[ui.status_line]`) | 自定义脚本（`command`）或原生内置项（`builtin`） | 已可用（[agents/grok/](./agents/grok/)） |
 
-## 规划目录结构
+## 目录结构
 
 ```text
 agent-statusline/
 ├── AGENTS.md                        # 给 AI Agents 阅读的仓库开发与维护规范
 ├── README.md                        # 项目说明与使用指南
 ├── agents/
-│   └── agy/                         # Antigravity CLI 适配脚本与配置片段模板
+│   ├── agy/                         # Antigravity CLI 适配脚本与配置片段模板
+│   │   ├── statusline.sh
+│   │   └── settings.snippet.json
+│   ├── claude/                      # Claude Code 适配脚本、token 统计脚本与配置片段
+│   │   ├── statusline.sh
+│   │   ├── statusline-session-tokens.py
+│   │   └── settings.snippet.json
+│   ├── codex/                       # OpenAI Codex CLI 原生 [tui] status_line 配置片段
+│   │   └── config.snippet.toml
+│   └── grok/                        # Grok Build / CLI 适配脚本与配置片段
 │       ├── statusline.sh
-│       └── settings.snippet.json
-└── tests/                           # 各 Agent 模拟 payload 与渲染测试
+│       └── config.snippet.toml
+└── tests/                           # 各 Agent 模拟 payload 与渲染/配置测试
     ├── agy.json
-    └── test_agy.sh
+    ├── test_agy.sh
+    ├── claude.json
+    ├── test_claude.sh
+    ├── test_codex.sh
+    ├── grok.json
+    └── test_grok.sh
 ```
 
-> 随着 `claude`、`codex`、`grok` 接入，后续将按需扩展 `shared/` 公共渲染层与 `scripts/` 跨设备安装器。
+> 后续将按需补充 `shared/` 公共渲染层与 `scripts/` 跨设备自动安装/同步脚本。
 
 ## Antigravity CLI (`agy`) 模板说明
 
@@ -74,6 +88,98 @@ chmod +x ~/.gemini/antigravity-cli/statusline.sh
 
 ```bash
 ./tests/test_agy.sh
+```
+
+## Claude Code (`claude`) 模板说明
+
+`agents/claude/statusline.sh` 搭配同目录的 `agents/claude/statusline-session-tokens.py` 展示单行状态信息：
+
+```text
+agent-statusline (main +2 -1 ?1) Claude Opus xhigh ctx 24% 150K tok 100 t/s
+```
+
+- **目录与 Git 状态**：显示当前目录名、Git 分支（分离头指针自动回退短 SHA）、相对 `HEAD` 的增删行数（`+N -M`）与未跟踪文件数（`?K`）。
+- **模型与推理深度**：显示当前模型名（缺失时回退 `Claude`）、推理强度（`effort.level`）或在开启思考模式时显示 `think`。
+- **上下文与会话统计**：显示上下文占用百分比（缺失时自动按 `total_input_tokens / context_window_size` 兜底计算，支持 50%/80% 变色）；通过 `statusline-session-tokens.py` 增量解析 transcript JSONL（带偏移量与尾部校验字节缓存）汇总全会话 token（含 cache 读写）及近 5 轮输出速度（`t/s`）。
+- **运行依赖**：`bash`、`jq`、`python3`（用于会话总 token 与 `t/s`，缺失时安全降级显示 `— tok`）、`git`（可选）。
+
+### 手动启用
+
+```bash
+mkdir -p ~/.claude
+cp ./agents/claude/statusline.sh ~/.claude/statusline.sh
+cp ./agents/claude/statusline-session-tokens.py ~/.claude/statusline-session-tokens.py
+chmod +x ~/.claude/statusline.sh ~/.claude/statusline-session-tokens.py
+```
+
+参考 [agents/claude/settings.snippet.json](./agents/claude/settings.snippet.json) 将 `statusLine` 字段合并到 `~/.claude/settings.json`。
+
+### 验证测试
+
+```bash
+./tests/test_claude.sh
+```
+
+## OpenAI Codex CLI (`codex`) 模板说明
+
+Codex CLI 仅支持通过 `~/.codex/config.toml` 的 `[tui]` 配置节启用内置状态栏项。仓库内 [agents/codex/config.snippet.toml](./agents/codex/config.snippet.toml) 启用了以下顺序与彩色输出：
+
+```toml
+[tui]
+status_line = [
+  "model-with-reasoning",
+  "current-dir",
+  "context-remaining",
+  "context-window-size",
+  "used-tokens",
+  "session-id",
+]
+status_line_use_colors = true
+```
+
+### 手动启用
+
+将 [agents/codex/config.snippet.toml](./agents/codex/config.snippet.toml) 中的 `status_line` 与 `status_line_use_colors` 合并到 `~/.codex/config.toml` 的 `[tui]` 节下（注意保留 `[tui]` 节下原有其他字段，勿整文件覆盖）。
+
+### 验证测试
+
+```bash
+./tests/test_codex.sh
+```
+
+## Grok Build / CLI (`grok`) 模板说明
+
+`agents/grok/statusline.sh` 以 `│` 分隔展示紧凑单行状态栏：
+
+```text
+agent-statusline │ ctx 42% │ 149k tok │ main +5 -1
+```
+
+- **目录与上下文**：显示末级目录名与上下文占用率（达到 `auto_compact_threshold_percent` 变黄、`>= 90%` 变红），缺失字段自动隐藏而非显示为 `0`。
+- **会话 Token 与 Git 变更**：汇总 `session_input_tokens + session_output_tokens`；仅在检出分支时统计相对 `HEAD` 的增删行数以及未跟踪文本文件行数（自动跳过二进制文件与超 1 MiB 大文件，超过 400 个未跟踪文件时附加 `…`）。
+- **低开销缓存**：`state` 事件触发时对 Git 统计缓存 3 秒，`refresh_interval` 定时刷新时强制重算；兼容 macOS 与 Linux `stat` 参数。
+- **运行依赖**：`bash`、`jq`（缺失时安全退出）、`git`（可选）。
+
+### 手动启用
+
+```bash
+mkdir -p ~/.grok
+cp ./agents/grok/statusline.sh ~/.grok/statusline.sh
+chmod +x ~/.grok/statusline.sh
+```
+
+参考 [agents/grok/config.snippet.toml](./agents/grok/config.snippet.toml) 将 `[ui.status_line]` 配置节合并到 `~/.grok/config.toml`。
+
+### 验证测试
+
+```bash
+./tests/test_grok.sh
+```
+
+## 全量测试
+
+```bash
+./tests/test_agy.sh && ./tests/test_claude.sh && ./tests/test_codex.sh && ./tests/test_grok.sh
 ```
 
 ## 跨设备同步工作流（规划）
