@@ -196,6 +196,25 @@ calc_tps_x10() {
   return 1
 }
 
+stream_small_files_with_rs() {
+  local f content
+  for f in "$@"; do
+    [ -r "$f" ] || continue
+    if { content=$(< "$f"); } 2>/dev/null; then
+      printf '\036%s\n%s\n' "$f" "$content"
+    fi
+  done
+}
+
+stream_files_with_rs() {
+  local f
+  for f in "$@"; do
+    printf '\036%s\n' "$f"
+    cat "$f" 2>/dev/null || true
+    printf '\n'
+  done
+}
+
 # ─── Parse JSON from stdin (Single jq pass for performance) ──────────────────
 INPUT=$(cat || true)
 [ -z "$INPUT" ] && INPUT="{}"
@@ -215,6 +234,7 @@ SUBAGENTS="0"
 BG_TASKS="0"
 MODEL=""
 COLS="0"
+TRANSCRIPT_PATH=""
 
 if command -v jq >/dev/null 2>&1; then
   PARSED=$(
@@ -233,7 +253,8 @@ if command -v jq >/dev/null 2>&1; then
       (if .subagents | type == "array" then (.subagents | length) else 0 end),
       (.task_count // 0),
       (.model.display_name // ""),
-      (if (.terminal_width // 0) > 0 then .terminal_width else 0 end)
+      (if (.terminal_width // 0) > 0 then .terminal_width else 0 end),
+      (.transcript_path // "")
     ' 2>/dev/null || true
   )
 
@@ -254,6 +275,7 @@ if command -v jq >/dev/null 2>&1; then
       IFS= read -r BG_TASKS || true
       IFS= read -r MODEL || true
       IFS= read -r COLS || true
+      IFS= read -r TRANSCRIPT_PATH || true
     } <<< "$PARSED"
   fi
 fi
@@ -273,12 +295,408 @@ if ! [[ "$COLS" =~ ^[0-9]+$ ]] || [ "$COLS" -le 0 ]; then
   fi
 fi
 
+# ─── Session Cumulative Tokens (transcript.jsonl across swarm & subagents) ───
+STATE_DIR="${STATUSLINE_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/agent-statusline-${UID:-$(id -u)}}"
+STDIN_SESSION_TOKENS="$SESSION_TOKENS"
+
+BRAIN_ROOT=""
+TP_EXP=""
+if [ -n "$TRANSCRIPT_PATH" ]; then
+  TP_EXP="$TRANSCRIPT_PATH"
+  if [ -n "${HOME:-}" ] && [[ "$TP_EXP" == "~/"* ]]; then
+    TP_EXP="${HOME}/${TP_EXP#"~/"}"
+  fi
+  if [ -z "$CONV_ID" ] && [[ "$TP_EXP" == */.system_generated/logs/transcript.jsonl ]]; then
+    CONV_DIR_FROM_TP="${TP_EXP%/.system_generated/logs/transcript.jsonl}"
+    if [[ "$CONV_DIR_FROM_TP" == */* ]]; then
+      CONV_ID="${CONV_DIR_FROM_TP##*/}"
+    fi
+  fi
+fi
+if [ -n "${STATUSLINE_AGY_BRAIN_DIR:-}" ]; then
+  BRAIN_ROOT="$STATUSLINE_AGY_BRAIN_DIR"
+elif [ -n "$TP_EXP" ] && [[ "$TP_EXP" == */.system_generated/logs/transcript.jsonl ]]; then
+  CONV_DIR_FROM_TP="${TP_EXP%/.system_generated/logs/transcript.jsonl}"
+  if [[ "$CONV_DIR_FROM_TP" == */* ]]; then
+    BRAIN_ROOT="${CONV_DIR_FROM_TP%/*}"
+    [ -z "$BRAIN_ROOT" ] && BRAIN_ROOT="/"
+  fi
+fi
+if [ -z "$BRAIN_ROOT" ] && [ -n "${HOME:-}" ]; then
+  BRAIN_ROOT="${HOME}/.gemini/antigravity-cli/brain"
+fi
+while [ "${#BRAIN_ROOT}" -gt 1 ] && [[ "$BRAIN_ROOT" == */ ]]; do
+  BRAIN_ROOT="${BRAIN_ROOT%/}"
+done
+
+if command -v jq >/dev/null 2>&1 \
+   && [ -n "$CONV_ID" ] && [[ "$CONV_ID" =~ ^[a-zA-Z0-9_-]+$ ]] \
+   && [ -n "$BRAIN_ROOT" ] && [ -d "$BRAIN_ROOT" ]; then
+  BRAIN_PREFIX="$BRAIN_ROOT"
+  [ "$BRAIN_PREFIX" = "/" ] && BRAIN_PREFIX=""
+
+  # Resolve worker -> coordinator root when focused on a swarm worker
+  ROOT_CONV_ID="$CONV_ID"
+  SELF_MEMBERS="${BRAIN_PREFIX}/${CONV_ID}/.system_generated/swarm/members.json"
+  if [ ! -f "$SELF_MEMBERS" ] || [ ! -r "$SELF_MEMBERS" ]; then
+    MSG_DIR="${BRAIN_PREFIX}/${CONV_ID}/.system_generated/messages"
+    if [ -d "$MSG_DIR" ]; then
+      MSG_FILES=()
+      for mf in "$MSG_DIR"/*.json; do
+        [ -f "$mf" ] && [ -r "$mf" ] || continue
+        [ "${mf##*/}" = "read.json" ] && continue
+        MSG_FILES+=("$mf")
+      done
+      if [ "${#MSG_FILES[@]}" -gt 0 ]; then
+        CAND_ROOTS=$(
+          stream_small_files_with_rs "${MSG_FILES[@]}" | jq -n -R -r '
+            reduce inputs as $l ({cur: "", files: {}};
+              if ($l | startswith("\u001e")) then
+                .cur = ($l | .[1:])
+              else
+                .files[.cur] = ((.files[.cur] // "") + $l + "\n")
+              end
+            )
+            | .files | to_entries[]
+            | (.value | fromjson? // empty)
+            | if type == "object" and (.sourceMetadata | type) == "object" then
+                (.sourceMetadata.rootConversationId | select(type == "string" and length > 0))
+              else empty end
+          ' 2>/dev/null || true
+        )
+        if [ -n "$CAND_ROOTS" ]; then
+          while IFS= read -r cand_root; do
+            cand_members="${BRAIN_PREFIX}/${cand_root}/.system_generated/swarm/members.json"
+            if [[ "$cand_root" =~ ^[a-zA-Z0-9_-]+$ ]] \
+               && [ -f "$cand_members" ] && [ -r "$cand_members" ]; then
+              ROOT_CONV_ID="$cand_root"
+              break
+            fi
+          done <<< "$CAND_ROOTS"
+        fi
+      fi
+    fi
+  fi
+
+  # Deduplicated BFS over swarm/members.json and recursive subagents/*.json
+  MAX_CONVS=64
+  QUEUE=("$ROOT_CONV_ID")
+  VISITED="|${ROOT_CONV_ID}|"
+  Q_IDX=0
+
+  while [ "$Q_IDX" -lt "${#QUEUE[@]}" ] && [ "${#QUEUE[@]}" -lt "$MAX_CONVS" ]; do
+    cid="${QUEUE[Q_IDX]}"
+    Q_IDX=$((Q_IDX + 1))
+
+    META_FILES=()
+    mfile="${BRAIN_PREFIX}/${cid}/.system_generated/swarm/members.json"
+    [ -f "$mfile" ] && [ -r "$mfile" ] && META_FILES+=("$mfile")
+
+    sdir="${BRAIN_PREFIX}/${cid}/.system_generated/subagents"
+    if [ -d "$sdir" ]; then
+      for sf in "$sdir"/*.json; do
+        [ -f "$sf" ] && [ -r "$sf" ] || continue
+        META_FILES+=("$sf")
+      done
+    fi
+
+    if [ "${#META_FILES[@]}" -gt 0 ]; then
+      CHILD_IDS=$(
+        stream_small_files_with_rs "${META_FILES[@]}" | jq -n -R -r '
+          reduce inputs as $l ({cur: "", files: {}};
+            if ($l | startswith("\u001e")) then
+              .cur = ($l | .[1:])
+            else
+              .files[.cur] = ((.files[.cur] // "") + $l + "\n")
+            end
+          )
+          | .files | to_entries[]
+          | (.value | fromjson? // empty)
+          | if type == "object" then
+              (if (.members | type) == "object" then
+                (.members[]? | if type == "object" then (.conversation_id | select(type == "string" and length > 0)) else empty end)
+              else empty end),
+              (.conversationId | select(type == "string" and length > 0))
+            else empty end
+        ' 2>/dev/null || true
+      )
+      if [ -n "$CHILD_IDS" ]; then
+        while IFS= read -r child_id; do
+          [ -n "$child_id" ] || continue
+          [[ "$child_id" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
+          if [[ "$VISITED" != *"|${child_id}|"* ]]; then
+            VISITED="${VISITED}${child_id}|"
+            QUEUE+=("$child_id")
+            [ "${#QUEUE[@]}" -ge "$MAX_CONVS" ] && break
+          fi
+        done <<< "$CHILD_IDS"
+      fi
+    fi
+  done
+
+  if [[ "$VISITED" != *"|${CONV_ID}|"* ]] && [ "${#QUEUE[@]}" -lt "$MAX_CONVS" ]; then
+    VISITED="${VISITED}${CONV_ID}|"
+    QUEUE+=("$CONV_ID")
+  fi
+
+  ROOT_TRANSCRIPT="${BRAIN_PREFIX}/${ROOT_CONV_ID}/.system_generated/logs/transcript.jsonl"
+
+  T_CIDS=()
+  T_FILES=()
+  T_IS_ROOT=()
+  for cid in "${QUEUE[@]}"; do
+    tfile="${BRAIN_PREFIX}/${cid}/.system_generated/logs/transcript.jsonl"
+    if [ -f "$tfile" ] && [ -r "$tfile" ] && [ -s "$tfile" ]; then
+      T_CIDS+=("$cid")
+      T_FILES+=("$tfile")
+      if [ "$cid" = "$ROOT_CONV_ID" ]; then
+        T_IS_ROOT+=(1)
+      else
+        T_IS_ROOT+=(0)
+      fi
+    fi
+  done
+
+  if [ "${#T_FILES[@]}" -gt 0 ]; then
+    T_INO=()
+    T_SIZE=()
+    T_MTIME=()
+    for ((i = 0; i < ${#T_FILES[@]}; i++)); do
+      T_INO+=("")
+      T_SIZE+=("")
+      T_MTIME+=("")
+    done
+
+    STAT_OUT=$(stat -c $'%i\t%s\t%Y\t%n' "${T_FILES[@]}" 2>/dev/null || true)
+    if [ -z "$STAT_OUT" ]; then
+      STAT_OUT=$(stat -f $'%i\t%z\t%m\t%N' "${T_FILES[@]}" 2>/dev/null || true)
+    fi
+    if [ -n "$STAT_OUT" ]; then
+      while IFS=$'\t' read -r s_ino s_size s_mtime s_path; do
+        [[ "$s_ino" =~ ^[0-9]+$ ]] && [[ "$s_size" =~ ^[0-9]+$ ]] && [[ "$s_mtime" =~ ^[0-9]+$ ]] || continue
+        for ((i = 0; i < ${#T_FILES[@]}; i++)); do
+          if [ "${T_FILES[i]}" = "$s_path" ]; then
+            T_INO[i]="$s_ino"
+            T_SIZE[i]="$s_size"
+            T_MTIME[i]="$s_mtime"
+            break
+          fi
+        done
+      done <<< "$STAT_OUT"
+    fi
+
+    T_HAS_PREV=()
+    T_PREV_IN=()
+    T_PREV_CACHE=()
+    T_PREV_OUT=()
+    T_PREV_RAW_OUT=()
+    T_IN=()
+    T_CACHE=()
+    T_OUT=()
+    T_RAW_OUT=()
+    T_VALID=()
+    DIRTY_INDICES=()
+    DIRTY_FILES=()
+
+    for ((i = 0; i < ${#T_FILES[@]}; i++)); do
+      cid="${T_CIDS[i]}"
+      is_root="${T_IS_ROOT[i]}"
+      cfile="${STATE_DIR}/agy_ctok_${cid}.state"
+
+      has_prev=0
+      c_ino="" c_size="" c_mtime="" c_is_root="" c_in=0 c_cache=0 c_out=0 c_raw=0
+      if [ -f "$cfile" ] && [ -r "$cfile" ]; then
+        if read -r c_ino c_size c_mtime c_is_root c_in c_cache c_out c_raw < "$cfile" 2>/dev/null; then
+          if [[ "$c_ino" =~ ^[0-9]+$ ]] && [[ "$c_size" =~ ^[0-9]+$ ]] && [[ "$c_mtime" =~ ^[0-9]+$ ]] \
+             && [ "$c_is_root" = "$is_root" ] && [[ "$c_in" =~ ^[0-9]+$ ]] && [[ "$c_cache" =~ ^[0-9]+$ ]] \
+             && [[ "$c_out" =~ ^[0-9]+$ ]] && [[ "$c_raw" =~ ^[0-9]+$ ]]; then
+            has_prev=1
+          fi
+        fi
+      fi
+      if [ "$has_prev" -eq 0 ]; then
+        c_in=0 c_cache=0 c_out=0 c_raw=0
+      fi
+
+      T_HAS_PREV+=("$has_prev")
+      T_PREV_IN+=("$c_in")
+      T_PREV_CACHE+=("$c_cache")
+      T_PREV_OUT+=("$c_out")
+      T_PREV_RAW_OUT+=("$c_raw")
+
+      if [ "$has_prev" -eq 1 ] && [ -n "${T_INO[i]}" ] \
+         && [ "$c_ino" = "${T_INO[i]}" ] && [ "$c_size" = "${T_SIZE[i]}" ] \
+         && [ "$c_mtime" = "${T_MTIME[i]}" ]; then
+        T_IN+=("$c_in")
+        T_CACHE+=("$c_cache")
+        T_OUT+=("$c_out")
+        T_RAW_OUT+=("$c_raw")
+        T_VALID+=(1)
+      else
+        T_IN+=("$c_in")
+        T_CACHE+=("$c_cache")
+        T_OUT+=("$c_out")
+        T_RAW_OUT+=("$c_raw")
+        T_VALID+=(0)
+        DIRTY_INDICES+=("$i")
+        DIRTY_FILES+=("${T_FILES[i]}")
+      fi
+    done
+
+    if [ "${#DIRTY_FILES[@]}" -gt 0 ]; then
+      JQ_TOK_OUT=$(
+        stream_files_with_rs "${DIRTY_FILES[@]}" | jq -n -R -r --arg root_file "$ROOT_TRANSCRIPT" '
+          reduce inputs as $line (
+            {cur: "", files: {}};
+            if ($line | startswith("\u001e")) then
+              .cur = ($line | .[1:])
+            elif ($line == "" or $line == "\r") then .
+            else
+              .cur as $fn
+              | ($line | fromjson? // null) as $o
+              | if $o == null then
+                  if ($line | explode | all(. == 32 or . == 9 or . == 13 or . == 10)) then .
+                  else .files[$fn].bad = true
+                  end
+                elif ($o | type) != "object" then
+                  .files[$fn].bad = true
+                elif ($fn != $root_file)
+                     and ($o.type == "SYSTEM_MESSAGE")
+                     and (($o.content | type) == "string")
+                     and ($o.content | contains("Everything before this turn is @")) then
+                  .files[$fn] = {
+                    in: 0,
+                    cache: 0,
+                    out: 0,
+                    raw_out: (.files[$fn].raw_out // 0),
+                    bad: (.files[$fn].bad // false)
+                  }
+                else
+                  (if ($o.input_tokens | type) == "number" and $o.input_tokens > 0 then $o.input_tokens else 0 end) as $it
+                  | (if ($o.cache_read_tokens | type) == "number" and $o.cache_read_tokens > 0 then $o.cache_read_tokens else 0 end) as $ct
+                  | (if ($o.output_tokens | type) == "number" and $o.output_tokens > 0 then $o.output_tokens else 0 end) as $ot
+                  | .files[$fn].in      = ((.files[$fn].in      // 0) + $it)
+                  | .files[$fn].cache   = ((.files[$fn].cache   // 0) + $ct)
+                  | .files[$fn].out     = ((.files[$fn].out     // 0) + $ot)
+                  | .files[$fn].raw_out = ((.files[$fn].raw_out // 0) + $ot)
+                  | .files[$fn].bad     = (.files[$fn].bad      // false)
+                end
+            end
+          )
+          | .files | to_entries[]
+          | "\((.value.in // 0) | floor)\t\((.value.cache // 0) | floor)\t\((.value.out // 0) | floor)\t\((.value.raw_out // 0) | floor)\t\(if .value.bad then 1 else 0 end)\t\(.key)"
+        ' 2>/dev/null || true
+      )
+
+      CACHE_DIR_READY=0
+      if [ -n "$JQ_TOK_OUT" ]; then
+        while IFS=$'\t' read -r f_in f_cache f_out f_raw f_bad f_path; do
+          [[ "$f_in" =~ ^[0-9]+$ ]] || f_in=0
+          [[ "$f_cache" =~ ^[0-9]+$ ]] || f_cache=0
+          [[ "$f_out" =~ ^[0-9]+$ ]] || f_out=0
+          [[ "$f_raw" =~ ^[0-9]+$ ]] || f_raw=0
+          [[ "$f_bad" =~ ^[01]$ ]] || f_bad=1
+
+          match_idx=-1
+          for idx in "${DIRTY_INDICES[@]}"; do
+            if [ "${T_FILES[idx]}" = "$f_path" ]; then
+              match_idx="$idx"
+              break
+            fi
+          done
+          [ "$match_idx" -ge 0 ] || continue
+
+          if [ "$f_bad" -eq 1 ]; then
+            if [ "${T_HAS_PREV[match_idx]}" -eq 1 ]; then
+              T_IN[match_idx]="${T_PREV_IN[match_idx]}"
+              T_CACHE[match_idx]="${T_PREV_CACHE[match_idx]}"
+              T_OUT[match_idx]="${T_PREV_OUT[match_idx]}"
+              T_RAW_OUT[match_idx]="${T_PREV_RAW_OUT[match_idx]}"
+            else
+              T_IN[match_idx]="$f_in"
+              T_CACHE[match_idx]="$f_cache"
+              T_OUT[match_idx]="$f_out"
+              T_RAW_OUT[match_idx]="$f_raw"
+            fi
+            T_VALID[match_idx]=0
+          else
+            T_IN[match_idx]="$f_in"
+            T_CACHE[match_idx]="$f_cache"
+            T_OUT[match_idx]="$f_out"
+            T_RAW_OUT[match_idx]="$f_raw"
+            T_VALID[match_idx]=1
+
+            if [ -n "${T_INO[match_idx]}" ]; then
+              if [ "$CACHE_DIR_READY" -eq 0 ]; then
+                if mkdir -p "$STATE_DIR" 2>/dev/null; then
+                  chmod 700 "$STATE_DIR" 2>/dev/null || true
+                  if [ -d "$STATE_DIR" ] && [ -w "$STATE_DIR" ]; then
+                    CACHE_DIR_READY=1
+                  else
+                    CACHE_DIR_READY=-1
+                  fi
+                else
+                  CACHE_DIR_READY=-1
+                fi
+              fi
+              if [ "$CACHE_DIR_READY" -eq 1 ]; then
+                cfile="${STATE_DIR}/agy_ctok_${T_CIDS[match_idx]}.state"
+                tmp_cfile="${cfile}.tmp.$$"
+                if { printf '%s %s %s %s %d %d %d %d\n' \
+                  "${T_INO[match_idx]}" "${T_SIZE[match_idx]}" "${T_MTIME[match_idx]}" "${T_IS_ROOT[match_idx]}" \
+                  "$f_in" "$f_cache" "$f_out" "$f_raw" \
+                  > "$tmp_cfile"; } 2>/dev/null; then
+                  mv -f "$tmp_cfile" "$cfile" 2>/dev/null || rm -f "$tmp_cfile" 2>/dev/null || true
+                fi
+              fi
+            fi
+          fi
+        done <<< "$JQ_TOK_OUT"
+      fi
+    fi
+
+    TOTAL_IN=0
+    TOTAL_CACHE=0
+    TOTAL_OUT=0
+    FOCUSED_RAW_OUT=0
+    HAS_FOCUSED_STATS=0
+    for ((i = 0; i < ${#T_FILES[@]}; i++)); do
+      TOTAL_IN=$((TOTAL_IN + T_IN[i]))
+      TOTAL_CACHE=$((TOTAL_CACHE + T_CACHE[i]))
+      TOTAL_OUT=$((TOTAL_OUT + T_OUT[i]))
+      if [ "${T_CIDS[i]}" = "$CONV_ID" ] && [ "${T_VALID[i]}" -eq 1 ]; then
+        FOCUSED_RAW_OUT="${T_RAW_OUT[i]}"
+        HAS_FOCUSED_STATS=1
+      fi
+    done
+
+    case "${STATUSLINE_TOKEN_MODE:-total}" in
+      nocache)
+        TRANSCRIPT_TOKENS=$((TOTAL_IN + TOTAL_OUT))
+        ;;
+      *)
+        TRANSCRIPT_TOKENS=$((TOTAL_IN + TOTAL_CACHE + TOTAL_OUT))
+        ;;
+    esac
+
+    IN_FLIGHT_OUT=0
+    if [ "$HAS_FOCUSED_STATS" -eq 1 ] && [ "$OUT_TOKENS" -gt "$FOCUSED_RAW_OUT" ]; then
+      IN_FLIGHT_OUT=$((OUT_TOKENS - FOCUSED_RAW_OUT))
+    fi
+
+    if [ "$TRANSCRIPT_TOKENS" -gt 0 ]; then
+      SESSION_TOKENS=$((TRANSCRIPT_TOKENS + IN_FLIGHT_OUT))
+    else
+      SESSION_TOKENS="$STDIN_SESSION_TOKENS"
+    fi
+  fi
+fi
+
 # ─── TPS State Machine (tracks working/thinking duration only) ───────────────
 LAST_TPS_X10=0
 if [ -n "$CONV_ID" ]; then
   NOW_MS=$(now_ms)
   SAFE_CONV_ID="${CONV_ID//[^a-zA-Z0-9_-]/_}"
-  STATE_DIR="${STATUSLINE_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/agent-statusline-${UID:-$(id -u)}}"
   STATE_FILE="${STATE_DIR}/agy_tps_${SAFE_CONV_ID}.state"
 
   PREV_STATE=""
@@ -395,13 +813,15 @@ if [ -n "$CONV_ID" ]; then
     fi
   fi
 
-  mkdir -p "$STATE_DIR" 2>/dev/null && chmod 700 "$STATE_DIR" 2>/dev/null || true
-  TMP_STATE="${STATE_FILE}.tmp.$$"
-  if printf '%s %d %d %d %d %d %d %d %d\n' \
-    "${AGENT_STATE:-idle}" "$WORK_START_MS" "$WORK_START_TOK" "$WORK_END_MS" \
-    "$FIRST_TOK_MS" "$FIRST_TOK_VAL" "$LAST_TOK_MS" "$OUT_TOKENS" "$LAST_TPS_X10" \
-    > "$TMP_STATE" 2>/dev/null; then
-    mv -f "$TMP_STATE" "$STATE_FILE" 2>/dev/null || rm -f "$TMP_STATE" 2>/dev/null || true
+  if mkdir -p "$STATE_DIR" 2>/dev/null; then
+    chmod 700 "$STATE_DIR" 2>/dev/null || true
+    TMP_STATE="${STATE_FILE}.tmp.$$"
+    if { printf '%s %d %d %d %d %d %d %d %d\n' \
+      "${AGENT_STATE:-idle}" "$WORK_START_MS" "$WORK_START_TOK" "$WORK_END_MS" \
+      "$FIRST_TOK_MS" "$FIRST_TOK_VAL" "$LAST_TOK_MS" "$OUT_TOKENS" "$LAST_TPS_X10" \
+      > "$TMP_STATE"; } 2>/dev/null; then
+      mv -f "$TMP_STATE" "$STATE_FILE" 2>/dev/null || rm -f "$TMP_STATE" 2>/dev/null || true
+    fi
   fi
 fi
 

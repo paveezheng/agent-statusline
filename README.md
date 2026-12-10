@@ -70,9 +70,12 @@ agent-statusline/
 ```
 
 - **左侧信息**：Fish 风格路径首字母缩写（保留末级目录名）、Git 分支与脏标记（`*`）及未提交增删行数（`+N` / `-M`）。
-- **状态统计**：15 段 Unicode 上下文进度条与百分比（`ctx`）、会话累计 token（`tok`）、非零时自动显示的 `A`（artifacts）/ `S`（subagents）/ `T`（tasks）、沙箱状态（`SB ON/off`）、以及基于毫秒级状态机计算的纯生成吞吐速度（`tps`）。
+- **状态统计**：15 段 Unicode 上下文进度条与百分比（`ctx`，反映当前焦点会话上下文占比）、会话累计 token（`tok`，自动聚合主会话、`/swarm` 所有 worker/helper/已结束 worker 与递归 subagents 的 `transcript.jsonl`，去重且不重复计入 `fork` 继承的历史上下文；无本地日志时自动回退至 `stdin`）、非零时自动显示的 `A`（artifacts）/ `S`（subagents）/ `T`（tasks）、沙箱状态（`SB ON/off`）、以及基于毫秒级状态机计算的当前焦点会话纯生成吞吐速度（`tps`）。
 - **右侧对齐**：当前执行模式（`default` / `auto` / `accept-edits` / `plan`）与当前模型名称，右对齐贴齐终端边缘。
 - **运行依赖**：`bash`、`jq`（缺失时安全降级）、`git`（可选，用于分支与 diff 统计）。
+- **可选环境变量**：
+  - `STATUSLINE_TOKEN_MODE`：`tok` 统计口径，默认 `total`（`input + cache_read + output`），设为 `nocache` 则仅统计 `input + output`。
+  - `STATUSLINE_AGY_BRAIN_DIR`：覆盖 `agy` 会话 `brain/` 目录路径（默认优先从 `stdin.transcript_path` 推导，其次回退至 `~/.gemini/antigravity-cli/brain`）。
 
 ### 手动启用（在 `install.sh` 完成前）
 
