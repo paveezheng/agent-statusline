@@ -37,8 +37,9 @@ agent-statusline/
 ├── AGENTS.md                        # 给 AI Agents 阅读的仓库开发与维护规范
 ├── README.md                        # 项目说明与使用指南
 ├── agents/
-│   ├── agy/                         # Antigravity CLI 适配脚本与配置片段模板
+│   ├── agy/                         # Antigravity CLI 适配脚本、token 统计脚本与配置片段
 │   │   ├── statusline.sh
+│   │   ├── statusline-session-tokens.py
 │   │   └── settings.snippet.json
 │   ├── claude/                      # Claude Code 适配脚本、token 统计脚本与配置片段
 │   │   ├── statusline.sh
@@ -63,26 +64,27 @@ agent-statusline/
 
 ## Antigravity CLI (`agy`) 模板说明
 
-`agents/agy/statusline.sh` 展示效果示例（宽屏单行，中/窄屏自动折行自适应）：
+`agents/agy/statusline.sh` 搭配同目录的 `agents/agy/statusline-session-tokens.py` 展示效果示例（宽屏单行，中/窄屏自动折行自适应）：
 
 ```text
 ~/C/agent-statusline main* +5 -2 ctx █░············· 9.7% tok 149k A 2 S 1 T 1 SB off tps 90.0    accept-edits Gemini 4 Neon (XHigh)
 ```
 
 - **左侧信息**：Fish 风格路径首字母缩写（保留末级目录名）、Git 分支与脏标记（`*`）及未提交增删行数（`+N` / `-M`）。
-- **状态统计**：15 段 Unicode 上下文进度条与百分比（`ctx`，反映当前焦点会话上下文占比）、会话累计 token（`tok`，自动聚合主会话、`/swarm` 所有 worker/helper/已结束 worker 与递归 subagents 的 `transcript.jsonl`，去重且不重复计入 `fork` 继承的历史上下文；无本地日志时自动回退至 `stdin`）、非零时自动显示的 `A`（artifacts）/ `S`（subagents）/ `T`（tasks）、沙箱状态（`SB ON/off`）、以及基于毫秒级状态机计算的当前焦点会话纯生成吞吐速度（`tps`）。
+- **状态统计**：15 段 Unicode 上下文进度条与百分比（`ctx`，反映当前焦点会话上下文占比）、全会话累计 token（`tok`，通过 `statusline-session-tokens.py` 增量解析主会话与全部 swarm worker / subagent transcript，含 `cache_read_tokens`、`CHECKPOINT` 压缩轮次与当前焦点会话实时流式输出增量，自动将聚焦在 worker 的视图回溯至 coordinator 汇总整组 swarm 用量并对 `fork` 复制历史去重，同时排除 `CANCELED` 轮次以对齐 AGY 原生口径；缺失 `python3` 或无本地 transcript 时优雅回退到 stdin `context_window` 统计）、非零时自动显示的 `A`（artifacts）/ `S`（subagents）/ `T`（tasks）、沙箱状态（`SB ON/off`）、以及仅基于当前焦点会话输出增量的纯生成吞吐速度（`tps`，不混入其他子 Agent 输出）。
 - **右侧对齐**：当前执行模式（`default` / `auto` / `accept-edits` / `plan`）与当前模型名称，右对齐贴齐终端边缘。
-- **运行依赖**：`bash`、`jq`（缺失时安全降级）、`git`（可选，用于分支与 diff 统计）。
+- **运行依赖**：`bash`、`jq`（缺失时安全降级）、`python3`（可选，3.9+ 标准库，用于主会话 + swarm/subagent 精确 token 统计，缺失时自动回退 stdin 统计）、`git`（可选，用于分支与 diff 统计）。
 - **可选环境变量**：
-  - `STATUSLINE_TOKEN_MODE`：`tok` 统计口径，默认 `total`（`input + cache_read + output`），设为 `nocache` 则仅统计 `input + output`。
-  - `STATUSLINE_AGY_BRAIN_DIR`：覆盖 `agy` 会话 `brain/` 目录路径（默认优先从 `stdin.transcript_path` 推导，其次回退至 `~/.gemini/antigravity-cli/brain`）。
+  - `STATUSLINE_TOKEN_MODE`：`tok` 统计口径，默认 `total`（含 `cache_read` / `cache_write` 全部 token），设为 `nocache`（不区分大小写）则仅统计 `input + output` 且不破坏共享缓存。
+  - `AGY_BRAIN_DIR` / `STATUSLINE_AGY_BRAIN_DIR` / `AGY_DATA_DIR`：覆盖 AGY `brain/` 目录路径；未设置时自动从 `stdin.transcript_path` 推导（无 `conversation_id` 时亦可从中回退推导会话 ID），最后回退至 `~/.gemini/antigravity-cli/brain`。
 
 ### 手动启用（在 `install.sh` 完成前）
 
 ```bash
 mkdir -p ~/.gemini/antigravity-cli
 cp ./agents/agy/statusline.sh ~/.gemini/antigravity-cli/statusline.sh
-chmod +x ~/.gemini/antigravity-cli/statusline.sh
+cp ./agents/agy/statusline-session-tokens.py ~/.gemini/antigravity-cli/statusline-session-tokens.py
+chmod +x ~/.gemini/antigravity-cli/statusline.sh ~/.gemini/antigravity-cli/statusline-session-tokens.py
 ```
 
 然后在 `agy` 中运行 `/statusline ~/.gemini/antigravity-cli/statusline.sh`，或参考 [agents/agy/settings.snippet.json](./agents/agy/settings.snippet.json) 将 `statusLine` 字段合并到 `~/.gemini/antigravity-cli/settings.json`。
